@@ -38,25 +38,24 @@ fn total_count(entries: &[DeckEntry]) -> u32 {
     entries.iter().map(|e| e.count).sum()
 }
 
-/// Sums decklist copy counts, or `None` when the total does not fit in `u32`.
-/// Submitted counts are client-supplied and the release profiles wrap on
-/// overflow, so the sum is checked (the fold `ability_utils::validate_distribution` uses).
-fn checked_count_total(counts: impl IntoIterator<Item = u32>) -> Option<u32> {
-    counts.into_iter().try_fold(0u32, u32::checked_add)
+fn to_count_map(cards: &[DeckCardCount]) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for card in cards {
+        if card.count > 0 {
+            *map.entry(card.name.clone()).or_insert(0) += card.count;
+        }
+    }
+    map
 }
 
-/// Copies per card name across `rows`, or `None` when any name's copies do not
-/// fit in `u32`. A name on several rows (repeated in one list, or in both the
-/// main deck and the sideboard) counts the sum of its rows; zero-count rows are ignored.
-fn checked_name_counts<'a>(
-    rows: impl IntoIterator<Item = (&'a str, u32)>,
-) -> Option<HashMap<String, u32>> {
-    let mut map: HashMap<String, u32> = HashMap::new();
-    for (name, count) in rows.into_iter().filter(|&(_, count)| count > 0) {
-        let total = map.entry(name.to_owned()).or_insert(0);
-        *total = total.checked_add(count)?;
+fn entries_to_count_map(entries: &[DeckEntry]) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for entry in entries {
+        if entry.count > 0 {
+            *map.entry(entry.card.name.clone()).or_insert(0) += entry.count;
+        }
     }
-    Some(map)
+    map
 }
 
 /// Projects every companion copy held outside the editable partitions back into
@@ -451,19 +450,13 @@ pub fn handle_submit_sideboard(
         return Err("Deck pool not found for player".to_string());
     };
 
-    // CR 100.2a / CR 100.2b + CR 100.5: the main deck must reach the minimum deck size. Counts
-    // are client-supplied: an overflowing total is refused, never wrapped.
-    let submitted_main_total = checked_count_total(main.iter().map(|card| card.count))
-        .ok_or_else(|| "Main deck card count overflows".to_string())?;
+    let submitted_main_total: u32 = main.iter().map(|c| c.count).sum();
     if submitted_main_total < min_main_deck_size {
         return Err(format!(
             "Main deck has {submitted_main_total} cards (minimum {min_main_deck_size})"
         ));
     }
-    // CR 100.4a: the sideboard cap is per-format (fifteen cards in constructed play). Counts
-    // are client-supplied: an overflowing total is refused, never wrapped.
-    let submitted_sideboard_total = checked_count_total(sideboard.iter().map(|card| card.count))
-        .ok_or_else(|| "Sideboard card count overflows".to_string())?;
+    let submitted_sideboard_total: u32 = sideboard.iter().map(|c| c.count).sum();
     if let Some(max) = max_sideboard_size {
         if submitted_sideboard_total > max {
             return Err(format!(
@@ -472,22 +465,23 @@ pub fn handle_submit_sideboard(
         }
     }
 
-    // CR 100.4: sideboarding exchanges cards between the deck and the sideboard
-    // between games, so the submitted partition must be exactly the registered pool.
-    let submitted_pool_map = checked_name_counts(
-        main.iter()
-            .chain(&sideboard)
-            .map(|card| (card.name.as_str(), card.count)),
-    )
-    .ok_or_else(|| "Submitted card counts overflow".to_string())?;
-    let registered_pool_map = checked_name_counts(
-        pool.registered_main
-            .iter()
-            .chain(pool.registered_sideboard.iter())
-            .chain(pool.registered_companion.iter())
-            .map(|entry| (entry.card.name.as_str(), entry.count)),
-    )
-    .ok_or_else(|| "Registered card pool count overflows".to_string())?;
+    let submitted_pool_map = {
+        let mut map = to_count_map(&main);
+        for (name, count) in to_count_map(&sideboard) {
+            *map.entry(name).or_insert(0) += count;
+        }
+        map
+    };
+    let registered_pool_map = {
+        let mut map = entries_to_count_map(&pool.registered_main);
+        for (name, count) in entries_to_count_map(&pool.registered_sideboard) {
+            *map.entry(name).or_insert(0) += count;
+        }
+        for (name, count) in entries_to_count_map(&pool.registered_companion) {
+            *map.entry(name).or_insert(0) += count;
+        }
+        map
+    };
     if submitted_pool_map != registered_pool_map {
         return Err("Submitted main+sideboard must match registered card pool".to_string());
     }
